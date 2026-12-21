@@ -1,0 +1,5 @@
+eslint.config.mjs
+tsconfig.json
+package-lock.json
+dist
+.github
