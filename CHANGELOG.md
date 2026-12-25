@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.2.0
+## 0.2.1
+
+- Changed the package author contact email to hello@sendbaze.com. No functional changes.
 
 Required fields now sit at the top level of the node and everything optional sits in a collection, as n8n's node guidelines ask. This moves some fields, so workflows built with 0.1.x need a look after the update.
 
