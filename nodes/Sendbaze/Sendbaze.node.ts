@@ -2,9 +2,13 @@
 /**
  * The Sendbaze node for n8n. Resources:
  *
- *   Email    send (html/text or a template with variables, class, tags, scheduledAt), get
+ *   Email    send (HTML, plain text or a template with variables, class, tags, scheduledAt), get
  *   SMS      send (class, sender id, tags, scheduledAt), get
- *   Contact  create or update (with the consent they gave), get, opt out
+ *   Contact  create or update (by email address, phone number or both, with the consent they
+ *            gave), get, opt out
+ *
+ * Fields a user must fill in are required and at the top level; everything optional sits in a
+ * collection (Options, Fields, Consent), as n8n's node guidelines ask.
  *
  * Every operation is the same request the API takes, so the rules are the API's: a verified
  * domain for live email, consent for a marketing SMS, STOP replies honoured. Errors come back
@@ -158,7 +162,16 @@ export class Sendbaze implements INodeType {
         required: true,
         type: "options",
         options: [
-          { name: "Subject and Body", value: "body" },
+          {
+            name: "Subject and HTML",
+            value: "body",
+            description: "An HTML body; add a plain-text version under Options",
+          },
+          {
+            name: "Subject and Plain Text",
+            value: "text",
+            description: "A plain-text body only",
+          },
           { name: "Saved Template", value: "template" },
         ],
         default: "body",
@@ -170,7 +183,9 @@ export class Sendbaze implements INodeType {
         type: "string",
         default: "",
         required: true,
-        displayOptions: { show: { resource: ["email"], operation: ["send"], content: ["body"] } },
+        displayOptions: {
+          show: { resource: ["email"], operation: ["send"], content: ["body", "text"] },
+        },
       },
       {
         displayName: "HTML",
@@ -178,7 +193,9 @@ export class Sendbaze implements INodeType {
         type: "string",
         typeOptions: { rows: 6 },
         default: "",
-        description: "The HTML body. Give HTML, text or both.",
+        required: true,
+        description:
+          "The HTML body. Spam filters read a plain-text version too: add one under Options.",
         displayOptions: { show: { resource: ["email"], operation: ["send"], content: ["body"] } },
       },
       {
@@ -187,8 +204,9 @@ export class Sendbaze implements INodeType {
         type: "string",
         typeOptions: { rows: 4 },
         default: "",
-        description: "The plain-text body; spam filters read it, so send one when you can",
-        displayOptions: { show: { resource: ["email"], operation: ["send"], content: ["body"] } },
+        required: true,
+        description: "The plain-text body",
+        displayOptions: { show: { resource: ["email"], operation: ["send"], content: ["text"] } },
       },
       {
         displayName: "Template ID",
@@ -198,16 +216,6 @@ export class Sendbaze implements INodeType {
         required: true,
         placeholder: "tpl_…",
         description: "From the Templates page of the dashboard, or GET /v1/templates",
-        displayOptions: {
-          show: { resource: ["email"], operation: ["send"], content: ["template"] },
-        },
-      },
-      {
-        displayName: "Subject Override",
-        name: "templateSubject",
-        type: "string",
-        default: "",
-        description: "Replaces the template's subject when set",
         displayOptions: {
           show: { resource: ["email"], operation: ["send"], content: ["template"] },
         },
@@ -255,6 +263,15 @@ export class Sendbaze implements INodeType {
             description:
               "Retries with the same key return the same message instead of sending twice",
           },
+          {
+            displayName: "Plain-Text Version",
+            name: "text",
+            type: "string",
+            typeOptions: { rows: 4 },
+            default: "",
+            description: "Sent alongside the HTML body; spam filters read it",
+            displayOptions: { show: { "/content": ["body"] } },
+          },
           { displayName: "Reply-To", name: "replyTo", type: "string", default: "" },
           {
             displayName: "Send At",
@@ -262,6 +279,14 @@ export class Sendbaze implements INodeType {
             type: "dateTime",
             default: "",
             description: "Queue the email at this time, up to 30 days ahead",
+          },
+          {
+            displayName: "Subject Override",
+            name: "templateSubject",
+            type: "string",
+            default: "",
+            description: "Replaces the template's subject when set",
+            displayOptions: { show: { "/content": ["template"] } },
           },
           {
             displayName: "Tags",
@@ -402,21 +427,41 @@ export class Sendbaze implements INodeType {
         ...show("contact"),
       },
       {
+        displayName: "Identify By",
+        name: "identifyBy",
+        required: true,
+        type: "options",
+        options: [
+          { name: "Email Address", value: "email" },
+          { name: "Phone Number", value: "phone" },
+          { name: "Both", value: "both" },
+        ],
+        default: "email",
+        description: "What the contact is found or created by",
+        ...show("contact", "upsert"),
+      },
+      {
         displayName: "Email Address",
         name: "contactEmail",
         type: "string",
         default: "",
-        description: "Give an email address, a phone number, or both",
-        ...show("contact", "upsert"),
+        required: true,
+        placeholder: "thandi@example.com",
+        displayOptions: {
+          show: { resource: ["contact"], operation: ["upsert"], identifyBy: ["email", "both"] },
+        },
       },
       {
         displayName: "Phone Number",
         name: "contactPhone",
         type: "string",
         default: "",
+        required: true,
         placeholder: "+27821234567",
         description: "E.164 form",
-        ...show("contact", "upsert"),
+        displayOptions: {
+          show: { resource: ["contact"], operation: ["upsert"], identifyBy: ["phone", "both"] },
+        },
       },
       fieldPairs(
         "attributes",
@@ -426,67 +471,79 @@ export class Sendbaze implements INodeType {
         "upsert",
       ),
       {
-        displayName: "Record Consent",
-        name: "recordConsent",
-        type: "boolean",
-        default: false,
-        description: "Whether to record that this person agreed to marketing messages",
-        ...show("contact", "upsert"),
-      },
-      {
-        displayName: "Consent Channel",
-        name: "consentChannel",
-        type: "multiOptions",
-        options: [
-          { name: "Email", value: "email" },
-          { name: "SMS", value: "sms" },
-        ],
-        default: ["email", "sms"],
-        displayOptions: {
-          show: { resource: ["contact"], operation: ["upsert"], recordConsent: [true] },
-        },
-      },
-      {
-        displayName: "Consent Source",
-        name: "consentSource",
-        required: true,
-        type: "options",
-        options: [
-          { name: "Form (They Ticked a Box)", value: "form" },
-          { name: "Existing Customer", value: "existing_customer" },
-          { name: "Import", value: "import" },
-          { name: "Manual", value: "manual" },
-        ],
-        default: "form",
-        displayOptions: {
-          show: { resource: ["contact"], operation: ["upsert"], recordConsent: [true] },
-        },
-      },
-      {
-        displayName: "Consent Evidence",
-        name: "consentEvidence",
-        type: "collection",
-        placeholder: "Add evidence",
+        displayName: "Consent",
+        name: "consent",
+        type: "fixedCollection",
+        // One entry only: a contact upsert records one consent.
+        typeOptions: { multipleValues: false },
+        placeholder: "Add consent",
         default: {},
-        description: "Kept with the consent and shown in the export a regulator can ask for",
-        displayOptions: {
-          show: { resource: ["contact"], operation: ["upsert"], recordConsent: [true] },
-        },
+        description:
+          "Record that this person agreed to marketing messages. Leave empty to record nothing.",
+        ...show("contact", "upsert"),
         options: [
           {
-            displayName: "Captured At",
-            name: "capturedAt",
-            type: "dateTime",
-            default: "",
-            description: "When they agreed; defaults to now",
+            name: "record",
+            displayName: "Consent",
+            values: [
+              {
+                displayName: "Channel",
+                name: "channel",
+                type: "multiOptions",
+                required: true,
+                options: [
+                  { name: "Email", value: "email" },
+                  { name: "SMS", value: "sms" },
+                ],
+                default: ["email", "sms"],
+                description:
+                  "Email consent needs the email address, SMS consent the phone number (Identify By)",
+              },
+              {
+                displayName: "Source",
+                name: "source",
+                type: "options",
+                required: true,
+                options: [
+                  { name: "Form (They Ticked a Box)", value: "form" },
+                  { name: "Existing Customer", value: "existing_customer" },
+                  { name: "Import", value: "import" },
+                  { name: "Manual", value: "manual" },
+                ],
+                default: "form",
+              },
+              {
+                displayName: "Evidence",
+                name: "evidence",
+                type: "collection",
+                placeholder: "Add evidence",
+                default: {},
+                description:
+                  "Kept with the consent and shown in the export a regulator can ask for",
+                options: [
+                  {
+                    displayName: "Captured At",
+                    name: "capturedAt",
+                    type: "dateTime",
+                    default: "",
+                    description: "When they agreed; defaults to now",
+                  },
+                  { displayName: "Form ID", name: "formId", type: "string", default: "" },
+                  { displayName: "Form URL", name: "url", type: "string", default: "" },
+                  { displayName: "IP Address", name: "ip", type: "string", default: "" },
+                  { displayName: "Note", name: "note", type: "string", default: "" },
+                  { displayName: "Reference", name: "reference", type: "string", default: "" },
+                  {
+                    displayName: "Text They Agreed To",
+                    name: "text",
+                    type: "string",
+                    default: "",
+                  },
+                  { displayName: "User Agent", name: "userAgent", type: "string", default: "" },
+                ],
+              },
+            ],
           },
-          { displayName: "Form ID", name: "formId", type: "string", default: "" },
-          { displayName: "Form URL", name: "url", type: "string", default: "" },
-          { displayName: "IP Address", name: "ip", type: "string", default: "" },
-          { displayName: "Note", name: "note", type: "string", default: "" },
-          { displayName: "Reference", name: "reference", type: "string", default: "" },
-          { displayName: "Text They Agreed To", name: "text", type: "string", default: "" },
-          { displayName: "User Agent", name: "userAgent", type: "string", default: "" },
         ],
       },
       {
@@ -564,13 +621,7 @@ async function run(
       class: param("class"),
       tags: toAddressList(options.tags),
       scheduledAt: isoOrEmpty(options.scheduledAt),
-      ...(content === "template"
-        ? {
-            templateId: param("templateId"),
-            subject: param("templateSubject"),
-            variables: toStringMap(param("variables", {})),
-          }
-        : { subject: param("subject"), html: param("html"), text: param("text") }),
+      ...emailContent(content, param, options),
     });
     return sendbazeRequest(this, "POST", "/v1/emails", {
       body,
@@ -609,22 +660,29 @@ async function run(
   }
 
   if (resource === "contact" && operation === "upsert") {
-    const email = text(param("contactEmail"));
-    const phone = text(param("contactPhone")).replace(/[\s()-]/g, "");
+    // Only the identifiers "Identify By" shows are read: a value left in a hidden field is not
+    // sent. With Both, one that an expression left empty is skipped and the other is used.
+    const identifyBy = param("identifyBy", "email") as string;
+    const email = identifyBy === "phone" ? "" : text(param("contactEmail"));
+    const phone = identifyBy === "email" ? "" : text(param("contactPhone")).replace(/[\s()-]/g, "");
     if (!email && !phone) {
-      throw new NodeOperationError(
-        this.getNode(),
-        "Give an email address or a phone number for the contact.",
-        {
-          itemIndex: i,
-        },
-      );
+      const wanted =
+        identifyBy === "both"
+          ? "an email address or a phone number"
+          : identifyBy === "phone"
+            ? "a phone number"
+            : "an email address";
+      throw new NodeOperationError(this.getNode(), `Give ${wanted} for the contact.`, {
+        itemIndex: i,
+        description:
+          "The field, or the expression in it, gave no value for this item. Identify By decides which of the two is used.",
+      });
     }
     let consent: IDataObject | undefined;
-    if (param("recordConsent", false)) {
-      const chosen = (param("consentChannel", []) as string[]).filter((c) =>
-        c === "email" ? !!email : !!phone,
-      );
+    const record = consentRecord(param("consent", {}));
+    if (record) {
+      const channels = Array.isArray(record.channel) ? (record.channel as string[]) : [];
+      const chosen = channels.filter((c) => (c === "email" ? !!email : !!phone));
       if (chosen.length === 0) {
         throw new NodeOperationError(
           this.getNode(),
@@ -632,11 +690,10 @@ async function run(
           { itemIndex: i },
         );
       }
-      const evidence = param("consentEvidence", {}) as IDataObject;
-      const { capturedAt, ...rest } = evidence;
+      const { capturedAt, ...rest } = (record.evidence ?? {}) as IDataObject;
       consent = withoutEmpty({
         channel: chosen.length === 1 ? chosen[0] : chosen,
-        source: param("consentSource"),
+        source: record.source || "form",
         evidence: withoutEmpty(rest),
         capturedAt: isoOrEmpty(capturedAt),
       });
@@ -674,6 +731,38 @@ async function run(
       itemIndex: i,
     },
   );
+}
+
+/**
+ * The content fields of an email for the chosen Content mode. Only the fields that mode shows
+ * are read, so a value left behind in a hidden field is never sent.
+ */
+function emailContent(
+  content: string,
+  param: (name: string, fallback?: unknown) => IDataObject[string],
+  options: IDataObject,
+): IDataObject {
+  if (content === "template") {
+    return {
+      templateId: param("templateId"),
+      subject: options.templateSubject,
+      variables: toStringMap(param("variables", {})),
+    };
+  }
+  if (content === "text") return { subject: param("subject"), text: param("text") };
+  return { subject: param("subject"), html: param("html"), text: options.text };
+}
+
+/**
+ * The single entry of the Consent fixed collection, or undefined when none was added. n8n
+ * gives `{}` for an empty collection and `{ record: { … } }` for a filled one.
+ */
+function consentRecord(value: unknown): IDataObject | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const record = (value as { record?: unknown }).record;
+  const entry: unknown = Array.isArray(record) ? record[0] : record;
+  if (!entry || typeof entry !== "object") return undefined;
+  return Object.keys(entry).length > 0 ? (entry as IDataObject) : undefined;
 }
 
 /** An id for the path; an empty one is refused here instead of calling the list endpoint. */

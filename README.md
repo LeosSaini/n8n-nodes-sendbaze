@@ -14,11 +14,16 @@ Create a **Sendbaze API** credential with an API key from the [API keys page](ht
 
 ## Sendbaze node
 
-| Resource | Operations                     | Notes                                                                                                                                         |
-| -------- | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| Email    | Send, Get                      | HTML and text, or a saved template with variables; transactional or marketing; CC, BCC, Reply-To, tags, send at a later time, idempotency key |
-| SMS      | Send, Get                      | One E.164 number; transactional or marketing; sender id, tags, send at a later time, idempotency key                                          |
-| Contact  | Create or Update, Get, Opt Out | By email address or phone number, with fields and the consent the person gave (channel, source, evidence)                                     |
+| Resource | Operations                     | Notes                                                                                                                                            |
+| -------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Email    | Send, Get                      | HTML, plain text, or a saved template with variables; transactional or marketing; CC, BCC, Reply-To, tags, send at a later time, idempotency key |
+| SMS      | Send, Get                      | One E.164 number; transactional or marketing; sender id, tags, send at a later time, idempotency key                                             |
+| Contact  | Create or Update, Get, Opt Out | By email address, phone number or both, with fields and the consent the person gave (channel, source, evidence)                                  |
+
+Fields you must fill in are at the top of the node; everything optional is under **Options** (or **Fields** and **Consent** on a contact):
+
+- **Email → Send**: _Content_ is _Subject and HTML_, _Subject and Plain Text_ or _Saved Template_. A plain-text version of an HTML email and a template's subject override are under **Options**.
+- **Contact → Create or Update**: _Identify By_ chooses the email address, the phone number or both. **Add consent** records that the person agreed to marketing messages; leave it out and no consent is recorded.
 
 Everything goes through the same API your code would call, so the rules are the API's: live email needs a verified domain, a marketing SMS needs a consent record for the number, STOP replies and unsubscribes are honoured, and errors come back with the API's code and message (for example `consent_missing: …`). Turn on **Continue on fail** to keep going and put the error on the item instead.
 
@@ -31,9 +36,27 @@ When the workflow is activated the node registers its own endpoint with `POST /v
 ## Example: SMS after a form
 
 1. **Form Trigger** collects a name, a number and a consent tick box.
-2. **Sendbaze → Contact → Create or Update** with the phone number, `first_name` as a field and **Record Consent** on (source _Form_, evidence the form URL).
+2. **Sendbaze → Contact → Create or Update**, _Identify By_ Phone Number, with `first_name` as a field and a **Consent** entry (channel _SMS_, source _Form_, evidence the form URL).
 3. **Sendbaze → SMS → Send**, marketing, `Hi {{ $json.first_name }}, thanks for signing up.`
 4. **Sendbaze Trigger** on _SMS Opted Out_ updates your CRM when someone replies STOP.
+
+## Upgrading from 0.1.x to 0.2.0
+
+0.2.0 moves the optional fields into collections. n8n drops a value whose field has moved, without a warning, so open each workflow that uses the node after updating.
+
+### Breaking changes
+
+These three keep running and quietly do less than before:
+
+- **Consent is no longer recorded until it is re-entered under Consent.** On Contact → Create or Update, choose **Add consent** and set the channel, source and evidence again. Until then the contact is saved without a consent, and a marketing SMS to that number is refused with `consent_missing`.
+- **Contacts that had both an email address and a phone number lose the phone number until _Identify By_ is set to _Both_.** _Identify By_ defaults to _Email Address_, and the phone number is then not sent.
+- **HTML emails that had a plain-text version are sent without it until it is re-added under Options.** Add **Options → Plain-Text Version** and enter the text again.
+
+Also re-enter, if you used them: a template email's **Subject Override** (now under **Options**; the template's own subject is used until then) and the trigger's **Description** (now under **Options**).
+
+Two cases stop with an error until they are fixed: an email with only a text body (set _Content_ to _Subject and Plain Text_ and enter the text again) and a contact with only a phone number (set _Identify By_ to _Phone Number_).
+
+Nothing changes for HTML emails without a plain-text version, template emails without a subject override, contacts identified by email address alone, or SMS.
 
 ## Documentation
 

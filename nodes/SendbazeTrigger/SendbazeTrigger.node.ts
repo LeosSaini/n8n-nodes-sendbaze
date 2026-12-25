@@ -22,6 +22,8 @@ import { CREDENTIAL_NAME, sendbazeRequest } from "../Sendbaze/transport";
 
 export const SIGNATURE_HEADER = "sendbaze-signature";
 const TOLERANCE_SECONDS = 300;
+/** The endpoint's description on the Webhooks page when the option is not set. */
+const DEFAULT_DESCRIPTION = "n8n workflow";
 
 const EVENTS = [
   { name: "Email Sent", value: "email.sent" },
@@ -110,12 +112,21 @@ export class SendbazeTrigger implements INodeType {
         description: "Leave empty to receive every event, including types added later",
       },
       {
-        displayName: "Description",
-        name: "description",
-        type: "string",
-        default: "n8n workflow",
-        description:
-          "Shown on the Webhooks page of the dashboard, so the endpoint can be told apart",
+        displayName: "Options",
+        name: "options",
+        type: "collection",
+        placeholder: "Add option",
+        default: {},
+        options: [
+          {
+            displayName: "Description",
+            name: "description",
+            type: "string",
+            default: DEFAULT_DESCRIPTION,
+            description:
+              "Shown on the Webhooks page of the dashboard, so the endpoint can be told apart",
+          },
+        ],
       },
     ],
   };
@@ -146,10 +157,8 @@ export class SendbazeTrigger implements INodeType {
       async create(this: IHookFunctions): Promise<boolean> {
         const url = this.getNodeWebhookUrl("default") as string;
         const events = this.getNodeParameter("events", []) as string[];
-        const description = String(this.getNodeParameter("description", "n8n workflow")).slice(
-          0,
-          200,
-        );
+        const options = this.getNodeParameter("options", {}) as IDataObject;
+        const description = String(options.description ?? DEFAULT_DESCRIPTION).slice(0, 200);
         const created = await sendbazeRequest<{ id: string; secret: string }>(
           this,
           "POST",

@@ -1,10 +1,12 @@
 // test/nodes.test.ts
 /**
  * The pieces that can go wrong quietly: the signature check, the field helpers, the API error
- * text, and the node descriptions n8n will load (names, credentials, every parameter shown
- * by a resource that exists).
+ * text, the node descriptions n8n will load (names, credentials, every parameter shown by a
+ * resource that exists), and the request each Content mode, Identify By choice and Consent
+ * entry produces.
  */
 import { createHmac } from "node:crypto";
+import type { IExecuteFunctions, IHttpRequestOptions } from "n8n-workflow";
 import { describe, expect, it } from "vitest";
 import { Sendbaze } from "../nodes/Sendbaze/Sendbaze.node";
 import {
@@ -139,7 +141,271 @@ describe("field helpers", () => {
   });
 });
 
+/**
+ * Runs the Sendbaze node on one item with the given parameters and returns the request it
+ * made. Parameters that are not given fall back as they do in n8n, so a field the chosen mode
+ * hides can be passed in to prove it is not sent.
+ */
+async function requestFor(parameters: Record<string, unknown>) {
+  const requests: IHttpRequestOptions[] = [];
+  const node = { name: "Sendbaze", type: "n8n-nodes-sendbaze.sendbaze", typeVersion: 1 };
+  const context = {
+    getInputData: () => [{ json: {} }],
+    getNodeParameter: (name: string, _item: number, fallback?: unknown) =>
+      name in parameters ? parameters[name] : fallback,
+    getNode: () => node,
+    continueOnFail: () => false,
+    getCredentials: async () => ({ apiKey: "sk_test_x", baseUrl: "https://api.sendbaze.com" }),
+    helpers: {
+      httpRequestWithAuthentication: async function (_name: string, request: IHttpRequestOptions) {
+        requests.push(request);
+        return { id: "ok" };
+      },
+    },
+  } as unknown as IExecuteFunctions;
+  await new Sendbaze().execute.call(context);
+  expect(requests).toHaveLength(1);
+  return requests[0]!;
+}
+
+const bodyFor = async (parameters: Record<string, unknown>) =>
+  (await requestFor(parameters)).body as Record<string, unknown>;
+
+describe("email content modes", () => {
+  const email = {
+    resource: "email",
+    operation: "send",
+    from: "Shop <orders@shop.co.za>",
+    to: "thandi@example.com",
+    class: "transactional",
+  };
+
+  it("Subject and HTML sends the HTML, with the plain-text version from Options when given", async () => {
+    const request = await requestFor({
+      ...email,
+      content: "body",
+      subject: "Hello",
+      html: "<p>Hi</p>",
+      emailOptions: { text: "Hi" },
+    });
+    expect(request.method).toBe("POST");
+    expect(request.url).toBe("https://api.sendbaze.com/v1/emails");
+    expect(request.body).toEqual({
+      from: "Shop <orders@shop.co.za>",
+      to: ["thandi@example.com"],
+      class: "transactional",
+      subject: "Hello",
+      html: "<p>Hi</p>",
+      text: "Hi",
+    });
+  });
+
+  it("Subject and HTML without a plain-text version sends no text, even if the top-level field holds one", async () => {
+    const body = await bodyFor({
+      ...email,
+      content: "body",
+      subject: "Hello",
+      html: "<p>Hi</p>",
+      text: "left over from Plain Text mode",
+      emailOptions: {},
+    });
+    expect(body.html).toBe("<p>Hi</p>");
+    expect(body).not.toHaveProperty("text");
+  });
+
+  it("Subject and Plain Text sends the text and no HTML", async () => {
+    const body = await bodyFor({
+      ...email,
+      content: "text",
+      subject: "Hello",
+      text: "Hi",
+      html: "<p>left over from HTML mode</p>",
+      emailOptions: { text: "the HTML mode's plain-text version" },
+    });
+    expect(body.subject).toBe("Hello");
+    expect(body.text).toBe("Hi");
+    expect(body).not.toHaveProperty("html");
+  });
+
+  it("Saved Template sends the template, its variables and the subject override from Options", async () => {
+    const withOverride = await bodyFor({
+      ...email,
+      content: "template",
+      templateId: "tpl_1",
+      variables: { pairs: [{ name: "first_name", value: "Thandi" }] },
+      subject: "left over from HTML mode",
+      html: "<p>left over</p>",
+      emailOptions: { templateSubject: "Your order" },
+    });
+    expect(withOverride).toEqual({
+      from: "Shop <orders@shop.co.za>",
+      to: ["thandi@example.com"],
+      class: "transactional",
+      templateId: "tpl_1",
+      subject: "Your order",
+      variables: { first_name: "Thandi" },
+    });
+    const without = await bodyFor({
+      ...email,
+      content: "template",
+      templateId: "tpl_1",
+      emailOptions: {},
+    });
+    expect(without).not.toHaveProperty("subject");
+    expect(without).not.toHaveProperty("html");
+    expect(without).not.toHaveProperty("text");
+  });
+});
+
+describe("contact create or update", () => {
+  const contact = {
+    resource: "contact",
+    operation: "upsert",
+    contactEmail: "thandi@example.com",
+    contactPhone: "+27 82 123 4567",
+  };
+
+  it("Identify By Email Address sends the email address only", async () => {
+    const request = await requestFor({ ...contact, identifyBy: "email" });
+    expect(request.url).toBe("https://api.sendbaze.com/v1/contacts");
+    expect(request.body).toEqual({ email: "thandi@example.com" });
+  });
+
+  it("Identify By Phone Number sends the phone number only", async () => {
+    expect(await bodyFor({ ...contact, identifyBy: "phone" })).toEqual({ phone: "+27821234567" });
+  });
+
+  it("Identify By Both sends both, or the one an expression did find", async () => {
+    expect(await bodyFor({ ...contact, identifyBy: "both" })).toEqual({
+      email: "thandi@example.com",
+      phone: "+27821234567",
+    });
+    expect(await bodyFor({ ...contact, identifyBy: "both", contactPhone: undefined })).toEqual({
+      email: "thandi@example.com",
+    });
+  });
+
+  it("refuses a contact whose chosen identifier is empty, without calling the API", async () => {
+    await expect(
+      requestFor({ ...contact, identifyBy: "phone", contactPhone: undefined }),
+    ).rejects.toThrow("Give a phone number for the contact.");
+    await expect(requestFor({ ...contact, identifyBy: "email", contactEmail: "" })).rejects.toThrow(
+      "Give an email address for the contact.",
+    );
+    await expect(
+      requestFor({ ...contact, identifyBy: "both", contactEmail: "", contactPhone: "" }),
+    ).rejects.toThrow("Give an email address or a phone number for the contact.");
+  });
+
+  it("an empty Consent collection sends no consent fields at all", async () => {
+    for (const consent of [undefined, {}, { record: {} }, { record: undefined }, { record: [] }]) {
+      const body = await bodyFor({
+        ...contact,
+        identifyBy: "both",
+        attributes: { pairs: [{ name: "first_name", value: "Thandi" }] },
+        ...(consent === undefined ? {} : { consent }),
+      });
+      expect(body).toEqual({
+        email: "thandi@example.com",
+        phone: "+27821234567",
+        attributes: { first_name: "Thandi" },
+      });
+      expect(JSON.stringify(body)).not.toMatch(/consent|channel|source|evidence|capturedAt/);
+    }
+  });
+
+  it("a Consent entry is sent once, for the channels that have their identifier", async () => {
+    const record = {
+      channel: ["email", "sms"],
+      source: "form",
+      evidence: {
+        url: "https://shop.co.za/join",
+        note: "",
+        capturedAt: "2026-12-01T10:00:00+02:00",
+      },
+    };
+    expect(
+      (await bodyFor({ ...contact, identifyBy: "both", consent: { record } })).consent,
+    ).toEqual({
+      channel: ["email", "sms"],
+      source: "form",
+      evidence: { url: "https://shop.co.za/join" },
+      capturedAt: "2026-12-01T08:00:00.000Z",
+    });
+    // Identified by email only: the SMS consent has no number to attach to.
+    expect(
+      (await bodyFor({ ...contact, identifyBy: "email", consent: { record } })).consent,
+    ).toMatchObject({ channel: "email" });
+    await expect(
+      requestFor({
+        ...contact,
+        identifyBy: "email",
+        consent: { record: { channel: ["sms"], source: "form" } },
+      }),
+    ).rejects.toThrow("A consent needs the matching identifier");
+  });
+});
+
 describe("node descriptions", () => {
+  it("keeps every optional field in a collection and lets Consent take one entry", () => {
+    const properties = new Sendbaze().description.properties;
+    const find = (name: string, content?: string) =>
+      properties.find(
+        (p) =>
+          p.name === name &&
+          (!content ||
+            (p.displayOptions?.show?.content as string[] | undefined)?.includes(content)),
+      )!;
+    const names = properties.map((p) => p.name);
+    for (const moved of [
+      "templateSubject",
+      "recordConsent",
+      "consentChannel",
+      "consentSource",
+      "consentEvidence",
+    ]) {
+      expect(names).not.toContain(moved);
+    }
+    expect(find("html").required).toBe(true);
+    expect(find("html").displayOptions?.show?.content).toEqual(["body"]);
+    expect(find("text").required).toBe(true);
+    expect(find("text").displayOptions?.show?.content).toEqual(["text"]);
+    expect(find("subject").displayOptions?.show?.content).toEqual(["body", "text"]);
+    expect((find("content").options as { value: string }[]).map((o) => o.value)).toEqual([
+      "body",
+      "text",
+      "template",
+    ]);
+    const emailOptions = (find("emailOptions").options as { name: string }[]).map((o) => o.name);
+    expect(emailOptions).toContain("text");
+    expect(emailOptions).toContain("templateSubject");
+
+    expect(find("identifyBy").required).toBe(true);
+    expect((find("identifyBy").options as { value: string }[]).map((o) => o.value)).toEqual([
+      "email",
+      "phone",
+      "both",
+    ]);
+    expect(find("contactEmail").required).toBe(true);
+    expect(find("contactEmail").displayOptions?.show?.identifyBy).toEqual(["email", "both"]);
+    expect(find("contactPhone").required).toBe(true);
+    expect(find("contactPhone").displayOptions?.show?.identifyBy).toEqual(["phone", "both"]);
+
+    const consent = find("consent");
+    expect(consent.type).toBe("fixedCollection");
+    expect(consent.typeOptions?.multipleValues).toBe(false);
+    expect(consent.default).toEqual({});
+    const groups = consent.options as { name: string; values: { name: string }[] }[];
+    expect(groups.map((g) => g.name)).toEqual(["record"]);
+    expect(groups[0]!.values.map((v) => v.name)).toEqual(["channel", "source", "evidence"]);
+
+    const triggerProperties = new SendbazeTrigger().description.properties;
+    expect(triggerProperties.map((p) => p.name)).toEqual(["events", "options"]);
+    expect((triggerProperties[1]!.options as { name: string }[]).map((o) => o.name)).toEqual([
+      "description",
+    ]);
+  });
+
   it("name the credential and show every parameter under a known resource", () => {
     const node = new Sendbaze().description;
     expect(node.name).toBe("sendbaze");
